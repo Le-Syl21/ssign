@@ -26,7 +26,7 @@
 <meta name="color-scheme" content="light dark">
 <link rel="icon" type="image/svg+xml" href="../img/favicon.svg">
 <link rel="stylesheet" href="../style.css">
-<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "@id": "https://le-syl21.github.io/ssign/#app", "name": "ssign", "description": "Outil en ligne de commande qui signe en Authenticode les binaires Windows avec un certificat cloud Certum SimplySign depuis Linux, macOS ou Windows, sans SimplySign Desktop.", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS, Windows", "url": "https://le-syl21.github.io/ssign/", "downloadUrl": "https://github.com/Le-Syl21/ssign/releases/latest", "license": "https://opensource.org/licenses/MIT", "codeRepository": "https://github.com/Le-Syl21/ssign", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "EUR"}, "softwareVersion": "0.1.8"}, {"@type": "WebPage", "name": "Module PKCS#11 osslsigncode pour Certum SimplySign : signer MSI, CAB, scripts – ssign", "description": "ssign-pkcs11 présente votre clé cloud Certum SimplySign à osslsigncode via PKCS#11, pour signer MSI, CAB, catalogues, APPX et scripts PowerShell sous Linux ou macOS, sans SimplySign Desktop.", "url": "https://le-syl21.github.io/ssign/fr/pkcs11.html", "inLanguage": "fr", "about": {"@id": "https://le-syl21.github.io/ssign/#app"}}]}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "@id": "https://le-syl21.github.io/ssign/#app", "name": "ssign", "description": "Outil en ligne de commande qui signe en Authenticode les binaires Windows avec un certificat cloud Certum SimplySign depuis Linux, macOS ou Windows, sans SimplySign Desktop.", "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS, Windows", "url": "https://le-syl21.github.io/ssign/", "downloadUrl": "https://github.com/Le-Syl21/ssign/releases/latest", "license": "https://opensource.org/licenses/MIT", "codeRepository": "https://github.com/Le-Syl21/ssign", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "EUR"}, "softwareVersion": "0.1.11"}, {"@type": "WebPage", "name": "Module PKCS#11 osslsigncode pour Certum SimplySign : signer MSI, CAB, scripts – ssign", "description": "ssign-pkcs11 présente votre clé cloud Certum SimplySign à osslsigncode via PKCS#11, pour signer MSI, CAB, catalogues, APPX et scripts PowerShell sous Linux ou macOS, sans SimplySign Desktop.", "url": "https://le-syl21.github.io/ssign/fr/pkcs11.html", "inLanguage": "fr", "about": {"@id": "https://le-syl21.github.io/ssign/#app"}}]}</script>
 </head>
 <body>
 <header class="site"><div class="wrap">
@@ -55,6 +55,9 @@ Desktop, sans p11-kit, sans carte à puce : le module parle au cloud en HTTPS c
 <code>pkcs11prov</code> s'il est présent, et se rabat sinon sur le moteur. Les deux fonctionnent avec le module. Sous
 Debian ou Ubuntu :</p>
 <pre><code>apt-get install osslsigncode libengine-pkcs11-openssl</code></pre>
+<p><strong>Ubuntu 24.04 :</strong> son moteur PKCS#11 (<code>libengine-pkcs11-openssl</code> 0.4.12-1.1ubuntu2) fait
+planter osslsigncode pendant la signature, quel que soit le format. Les contrôles de release de ssign passent sur
+Ubuntu 26.04. Sur 24.04, signez avec <a href="https://github.com/ebourg/jsign">jsign</a> et le même module.</p>
 
 <h2>3. Récupérer le certificat intermédiaire Certum</h2>
 <p>L'option <code>-ac</code> intègre l'intermédiaire Certum « Code Signing 2021 CA » pour que la chaîne se vérifie. Le
