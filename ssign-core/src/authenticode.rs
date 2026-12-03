@@ -558,10 +558,10 @@ mod tests {
 
     fn selftest_signature(prep: &Prepared) -> Vec<u8> {
         use rsa::pkcs8::DecodePrivateKey;
-        use rsa::{Pkcs1v15Sign, RsaPrivateKey};
-        let key = RsaPrivateKey::from_pkcs8_pem(include_str!("../tests/fixtures/selftest_key.pem"))
-            .unwrap();
-        key.sign(Pkcs1v15Sign::new::<Sha256>(), &prep.to_be_signed)
+        use rsa::PrivateKey;
+        let key =
+            PrivateKey::from_pkcs8_pem(include_str!("../tests/fixtures/selftest_key.pem")).unwrap();
+        key.pkcs1v15_sign_prehash::<Sha256>(&prep.to_be_signed)
             .unwrap()
     }
 
@@ -611,12 +611,12 @@ mod tests {
     #[ignore = "writes /tmp/ssign_selftest.exe for external osslsigncode verify"]
     fn selftest_assembles_verifiable_pe() {
         use rsa::pkcs8::DecodePrivateKey;
-        use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+        use rsa::PrivateKey;
 
         let pe = include_bytes!("../tests/fixtures/hello.exe");
         let cert_der = include_bytes!("../tests/fixtures/selftest_cert.der");
-        let key = RsaPrivateKey::from_pkcs8_pem(include_str!("../tests/fixtures/selftest_key.pem"))
-            .unwrap();
+        let key =
+            PrivateKey::from_pkcs8_pem(include_str!("../tests/fixtures/selftest_key.pem")).unwrap();
 
         let prep = prepare(
             pe,
@@ -627,7 +627,7 @@ mod tests {
         .unwrap();
         // Certum returns RSASSA-PKCS1-v1_5 over the signed-attrs digest; do the same.
         let signature = key
-            .sign(Pkcs1v15Sign::new::<Sha256>(), &prep.to_be_signed)
+            .pkcs1v15_sign_prehash::<Sha256>(&prep.to_be_signed)
             .unwrap();
         let ts = crate::timestamp::fetch("http://time.certum.pl/", &signature).ok();
         let signed = finalize(prep, &signature, cert_der, ts.as_deref()).unwrap();
