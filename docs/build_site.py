@@ -930,9 +930,9 @@ cloud over HTTPS like the rest of ssign.</p>
 <p>osslsigncode needs either the OpenSSL PKCS#11 provider or the libp11 engine: it loads <code>pkcs11prov</code> if
 present and falls back to the engine. Both work with the module. On Debian or Ubuntu:</p>
 {pre(APT)}
-<p><strong>Ubuntu 24.04:</strong> its PKCS#11 engine (<code>libengine-pkcs11-openssl</code> 0.4.12-1.1ubuntu2)
-crashes osslsigncode while it signs, whatever the format. ssign's release checks pass on Ubuntu 26.04. On 24.04, sign
-with <a href="https://github.com/ebourg/jsign">jsign</a> through the same module.</p>
+<p><strong>Ubuntu 24.04:</strong> with OpenSSL older than 3.0.13-0ubuntu3.17 (1 December 2026), osslsigncode can crash
+while it signs, whatever the format (<a href="https://bugs.launchpad.net/bugs/2158304">LP #2158304</a>). Upgrade
+<code>libssl3t64</code>: installing osslsigncode alone does not, CI images included.</p>
 
 <h2>3. Get the Certum intermediate certificate</h2>
 <p>The <code>-ac</code> option embeds the Certum “Code Signing 2021 CA” intermediate so that the chain verifies. The
@@ -995,9 +995,10 @@ Desktop, sans p11-kit, sans carte à puce : le module parle au cloud en HTTPS co
 <code>pkcs11prov</code> s'il est présent, et se rabat sinon sur le moteur. Les deux fonctionnent avec le module. Sous
 Debian ou Ubuntu :</p>
 {pre(APT)}
-<p><strong>Ubuntu 24.04 :</strong> son moteur PKCS#11 (<code>libengine-pkcs11-openssl</code> 0.4.12-1.1ubuntu2) fait
-planter osslsigncode pendant la signature, quel que soit le format. Les contrôles de release de ssign passent sur
-Ubuntu 26.04. Sur 24.04, signez avec <a href="https://github.com/ebourg/jsign">jsign</a> et le même module.</p>
+<p><strong>Ubuntu 24.04 :</strong> avec un OpenSSL plus ancien que 3.0.13-0ubuntu3.17 (1er décembre 2026), osslsigncode
+peut planter pendant la signature, quel que soit le format
+(<a href="https://bugs.launchpad.net/bugs/2158304">LP #2158304</a>). Mettez <code>libssl3t64</code> à jour : installer
+osslsigncode seul ne le fait pas, y compris sur les images de CI.</p>
 
 <h2>3. Récupérer le certificat intermédiaire Certum</h2>
 <p>L'option <code>-ac</code> intègre l'intermédiaire Certum « Code Signing 2021 CA » pour que la chaîne se vérifie. Le

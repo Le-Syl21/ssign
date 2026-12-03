@@ -205,10 +205,10 @@ verifies; for an EV certificate, pass "Extended Validation Code Signing 2021 CA"
 (`ssign-core/src/certs/cevcsca2021.der`) instead, or UAC shows "Unknown publisher". `ssign-pkcs11/tests/sign-all-formats.sh` signs one file of each format
 end to end.
 
-> **Ubuntu 24.04:** its OpenSSL PKCS#11 engine (`libengine-pkcs11-openssl`
-> 0.4.12-1.1ubuntu2) crashes `osslsigncode` while it signs, whatever the format.
-> ssign's release checks pass on Ubuntu 26.04. On 24.04, sign with
-> [jsign](https://github.com/ebourg/jsign) through the same module.
+> **Ubuntu 24.04:** with OpenSSL older than 3.0.13-0ubuntu3.17 (1 December 2026),
+> `osslsigncode` can crash while it signs, whatever the format
+> ([LP #2158304](https://bugs.launchpad.net/bugs/2158304)). Upgrade `libssl3t64`
+> (an `apt-get install` of osslsigncode alone does not, CI images included).
 
 ### Contributing — native formats wanted
 
@@ -412,10 +412,11 @@ demande qu'un seul code. `-ac` embarque l'intermédiaire Certum « Code Signing
 sinon la fenêtre UAC affiche « Éditeur inconnu ». `ssign-pkcs11/tests/sign-all-formats.sh`
 signe un fichier de chaque format de bout en bout.
 
-> **Ubuntu 24.04 :** son moteur PKCS#11 pour OpenSSL (`libengine-pkcs11-openssl`
-> 0.4.12-1.1ubuntu2) fait planter `osslsigncode` pendant la signature, quel que
-> soit le format. Les contrôles de release de ssign passent sur Ubuntu 26.04. Sur
-> 24.04, signez avec [jsign](https://github.com/ebourg/jsign) et le même module.
+> **Ubuntu 24.04 :** avec un OpenSSL plus ancien que 3.0.13-0ubuntu3.17 (1er
+> décembre 2026), `osslsigncode` peut planter pendant la signature, quel que soit
+> le format ([LP #2158304](https://bugs.launchpad.net/bugs/2158304)). Mettez
+> `libssl3t64` à jour (installer osslsigncode seul ne le fait pas, y compris sur
+> les images de CI).
 
 ### Contribuer — formats natifs recherchés
 

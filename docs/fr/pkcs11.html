@@ -55,9 +55,10 @@ Desktop, sans p11-kit, sans carte à puce : le module parle au cloud en HTTPS c
 <code>pkcs11prov</code> s'il est présent, et se rabat sinon sur le moteur. Les deux fonctionnent avec le module. Sous
 Debian ou Ubuntu :</p>
 <pre><code>apt-get install osslsigncode libengine-pkcs11-openssl</code></pre>
-<p><strong>Ubuntu 24.04 :</strong> son moteur PKCS#11 (<code>libengine-pkcs11-openssl</code> 0.4.12-1.1ubuntu2) fait
-planter osslsigncode pendant la signature, quel que soit le format. Les contrôles de release de ssign passent sur
-Ubuntu 26.04. Sur 24.04, signez avec <a href="https://github.com/ebourg/jsign">jsign</a> et le même module.</p>
+<p><strong>Ubuntu 24.04 :</strong> avec un OpenSSL plus ancien que 3.0.13-0ubuntu3.17 (1er décembre 2026), osslsigncode
+peut planter pendant la signature, quel que soit le format
+(<a href="https://bugs.launchpad.net/bugs/2158304">LP #2158304</a>). Mettez <code>libssl3t64</code> à jour : installer
+osslsigncode seul ne le fait pas, y compris sur les images de CI.</p>
 
 <h2>3. Récupérer le certificat intermédiaire Certum</h2>
 <p>L'option <code>-ac</code> intègre l'intermédiaire Certum « Code Signing 2021 CA » pour que la chaîne se vérifie. Le

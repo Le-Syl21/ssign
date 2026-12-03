@@ -170,9 +170,9 @@ jobs:
   pre-sign-checks:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    # Not 24.04 like the other Linux jobs: its libengine-pkcs11-openssl
-    # (0.4.12-1.1ubuntu2) crashes osslsigncode while signing. This job builds
-    # nothing, so the glibc of the released binaries is not affected.
+    # Not 24.04 like the other Linux jobs: on an image with
+    # OpenSSL older than 3.0.13-0ubuntu3.17, osslsigncode crashes while signing
+    # through the PKCS#11 engine (LP #2158304). This job builds nothing, so the glibc of the released binaries is not affected.
     runs-on: ubuntu-26.04
     environment: signing
     env:
