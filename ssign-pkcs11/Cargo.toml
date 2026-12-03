@@ -23,3 +23,5 @@ ssign-core = { path = "../ssign-core" }
 # can export our own and register the ssign backend.
 native-pkcs11 = { version = "0.2.27", features = ["custom-function-list"] }
 native-pkcs11-traits = "0.2.27"
+# The C types of the one function we wrap; already in the tree.
+pkcs11-sys = "0.2.25"

@@ -25,6 +25,9 @@ use native_pkcs11_traits::{
     Backend, Certificate, KeyAlgorithm, KeySearchOptions, PrivateKey, PublicKey, Result,
     SignatureAlgorithm,
 };
+use pkcs11_sys::{
+    CKR_ARGUMENTS_BAD, CKR_BUFFER_TOO_SMALL, CK_BYTE_PTR, CK_SESSION_HANDLE, CK_ULONG_PTR,
+};
 use ssign_core::session::CloudSession;
 
 /// Human-readable label for the token, certificate and key objects.
@@ -228,9 +231,11 @@ impl PrivateKey for CertumKey {
 
     fn sign(&self, algorithm: &SignatureAlgorithm, data: &[u8]) -> Result<Vec<u8>> {
         let digest = digest_to_sign(algorithm, data)?;
-        self.session
-            .sign_sha256(&digest)
-            .map_err(|e| boxed(format!("cloud signature failed: {e:#}")))
+        sign_once(self.session.key_id(), digest, || {
+            self.session
+                .sign_sha256(&digest)
+                .map_err(|e| boxed(format!("cloud signature failed: {e:#}")))
+        })
     }
 
     fn delete(&self) {}
@@ -238,6 +243,31 @@ impl PrivateKey for CertumKey {
     fn algorithm(&self) -> KeyAlgorithm {
         KeyAlgorithm::Rsa
     }
+}
+
+/// The last signature made: the key, the digest, the signature.
+type LastSignature = Option<(Vec<u8>, [u8; 32], Vec<u8>)>;
+static LAST_SIGNATURE: Mutex<LastSignature> = Mutex::new(None);
+
+/// A caller may ask for the length of the signature before the signature, and
+/// native-pkcs11 signs on both calls. PKCS#1 v1.5 is deterministic: answer the
+/// second call with the first one's signature rather than ask the cloud again.
+fn sign_once(
+    key_id: &[u8],
+    digest: [u8; 32],
+    sign: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let mut last = LAST_SIGNATURE
+        .lock()
+        .map_err(|_| boxed("signature lock poisoned"))?;
+    if let Some((key, signed, signature)) = last.as_ref() {
+        if key == key_id && *signed == digest {
+            return Ok(signature.clone());
+        }
+    }
+    let signature = sign()?;
+    *last = Some((key_id.to_vec(), digest, signature.clone()));
+    Ok(signature)
 }
 
 /// The 32-byte SHA-256 digest the cloud signs, from what the PKCS#11 caller
@@ -298,15 +328,40 @@ fn otp_code() -> Result<String> {
 // PKCS#11 entry point
 // ---------------------------------------------------------------------------
 
-/// `CKR_ARGUMENTS_BAD` — native-pkcs11 only re-exports `CKR_OK`, so spell this
-/// one value out rather than pull in `pkcs11-sys` for it.
-const CKR_ARGUMENTS_BAD: CK_RV = 7;
-
 static REGISTER: Once = Once::new();
+
+/// `C_SignFinal`, which native-pkcs11 refuses without a signature buffer.
+/// PKCS#11 lets a caller ask for the length that way first (OpenSC 0.27 does).
+///
+/// # Safety
+/// As PKCS#11 requires: `signature_len` valid, and `signature` null or as long
+/// as `*signature_len` says.
+unsafe extern "C" fn sign_final(
+    session: CK_SESSION_HANDLE,
+    signature: CK_BYTE_PTR,
+    signature_len: CK_ULONG_PTR,
+) -> CK_RV {
+    if !signature.is_null() || signature_len.is_null() {
+        return native_pkcs11::C_SignFinal(session, signature, signature_len);
+    }
+    // A buffer that cannot hold it: native-pkcs11 makes the signature, says so,
+    // and leaves the operation open for the real call.
+    let (mut byte, mut none) = (0u8, 0);
+    match native_pkcs11::C_SignFinal(session, &mut byte, &mut none) {
+        CKR_BUFFER_TOO_SMALL => match LAST_SIGNATURE.lock().ok().as_deref() {
+            Some(Some((_, _, signature))) => {
+                *signature_len = signature.len() as _;
+                CKR_OK
+            }
+            _ => CKR_ARGUMENTS_BAD,
+        },
+        other => other,
+    }
+}
 
 /// The one exported PKCS#11 symbol. It registers our backend once, then hands
 /// back native-pkcs11's function table (which routes every other call through
-/// the backend).
+/// the backend), with our `C_SignFinal` in it.
 ///
 /// # Safety
 /// `pp_function_list` must be a valid, writable pointer as required by PKCS#11.
@@ -317,6 +372,7 @@ pub unsafe extern "C" fn C_GetFunctionList(pp_function_list: CK_FUNCTION_LIST_PT
     }
     REGISTER.call_once(|| {
         native_pkcs11_traits::register_backend(Box::new(CertumBackend::new()));
+        (*std::ptr::addr_of_mut!(native_pkcs11::FUNC_LIST)).C_SignFinal = Some(sign_final);
     });
     *pp_function_list = std::ptr::addr_of_mut!(native_pkcs11::FUNC_LIST);
     CKR_OK
@@ -390,5 +446,121 @@ mod tests {
     fn other_algorithms_are_refused() {
         assert!(digest_to_sign(&SignatureAlgorithm::RsaPkcs1v15Sha384, b"x").is_err());
         assert!(digest_to_sign(&SignatureAlgorithm::Ecdsa, &[0u8; 32]).is_err());
+    }
+
+    const SIGNATURE: [u8; 256] = [0xa5; 256];
+    static CLOUD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A backend with one key that signs without the cloud.
+    struct FakeBackend;
+    #[derive(Debug)]
+    struct FakeKey;
+
+    impl PrivateKey for FakeKey {
+        fn id(&self) -> Vec<u8> {
+            vec![1]
+        }
+        fn label(&self) -> String {
+            LABEL.into()
+        }
+        fn sign(&self, algorithm: &SignatureAlgorithm, data: &[u8]) -> Result<Vec<u8>> {
+            sign_once(&[1], digest_to_sign(algorithm, data)?, || {
+                CLOUD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(SIGNATURE.to_vec())
+            })
+        }
+        fn delete(&self) {}
+        fn algorithm(&self) -> KeyAlgorithm {
+            KeyAlgorithm::Rsa
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn name(&self) -> String {
+            "fake".into()
+        }
+        fn find_all_certificates(&self) -> Result<Vec<Box<dyn Certificate>>> {
+            Ok(vec![])
+        }
+        fn find_private_key(&self, _: KeySearchOptions) -> Result<Option<Arc<dyn PrivateKey>>> {
+            Ok(Some(Arc::new(FakeKey)))
+        }
+        fn find_public_key(&self, _: KeySearchOptions) -> Result<Option<Box<dyn PublicKey>>> {
+            Ok(None)
+        }
+        fn find_all_private_keys(&self) -> Result<Vec<Arc<dyn PrivateKey>>> {
+            Ok(vec![Arc::new(FakeKey)])
+        }
+        fn find_all_public_keys(&self) -> Result<Vec<Arc<dyn PublicKey>>> {
+            Ok(vec![])
+        }
+        fn generate_key(&self, _: KeyAlgorithm, _: Option<&str>) -> Result<Arc<dyn PrivateKey>> {
+            Err(boxed("no"))
+        }
+    }
+
+    /// The length query OpenSC 0.27 makes: C_SignFinal without a buffer, then
+    /// with one. One cloud signature, and the operation ends.
+    #[test]
+    fn sign_final_gives_the_length_first() {
+        use native_pkcs11::{
+            C_FindObjects, C_FindObjectsFinal, C_FindObjectsInit, C_GetSlotList, C_Initialize,
+            C_OpenSession, C_SignInit, C_SignUpdate,
+        };
+        use pkcs11_sys::*;
+        use std::ptr::null_mut;
+
+        native_pkcs11_traits::register_backend(Box::new(FakeBackend));
+        unsafe {
+            assert_eq!(C_Initialize(null_mut()), CKR_OK);
+            let (mut slot, mut slots) = (0, 1);
+            assert_eq!(C_GetSlotList(CK_TRUE, &mut slot, &mut slots), CKR_OK);
+            let mut session = 0;
+            let rv = C_OpenSession(slot, CKF_SERIAL_SESSION, null_mut(), None, &mut session);
+            assert_eq!(rv, CKR_OK);
+
+            let mut class = CKO_PRIVATE_KEY;
+            let mut template = CK_ATTRIBUTE {
+                type_: CKA_CLASS,
+                pValue: std::ptr::addr_of_mut!(class).cast(),
+                ulValueLen: std::mem::size_of_val(&class) as _,
+            };
+            assert_eq!(C_FindObjectsInit(session, &mut template, 1), CKR_OK);
+            let (mut key, mut found) = (0, 0);
+            assert_eq!(C_FindObjects(session, &mut key, 1, &mut found), CKR_OK);
+            assert_eq!(found, 1);
+            assert_eq!(C_FindObjectsFinal(session), CKR_OK);
+
+            let mut len = 0;
+            assert_ne!(sign_final(session, null_mut(), &mut len), CKR_OK); // no operation yet
+
+            let mut mechanism = CK_MECHANISM {
+                mechanism: CKM_SHA256_RSA_PKCS,
+                pParameter: null_mut(),
+                ulParameterLen: 0,
+            };
+            assert_eq!(C_SignInit(session, &mut mechanism, key), CKR_OK);
+            for part in [b"one ".to_vec(), b"two".to_vec()] {
+                let mut part = part;
+                assert_eq!(
+                    C_SignUpdate(session, part.as_mut_ptr(), part.len() as _),
+                    CKR_OK
+                );
+            }
+            assert_eq!(sign_final(session, null_mut(), &mut len), CKR_OK);
+            assert_eq!(len as usize, SIGNATURE.len());
+            let mut signature = [0u8; 256];
+            assert_eq!(
+                sign_final(session, signature.as_mut_ptr(), &mut len),
+                CKR_OK
+            );
+            assert_eq!(signature, SIGNATURE);
+            assert_eq!(CLOUD_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // the operation is over
+            assert_ne!(
+                sign_final(session, signature.as_mut_ptr(), &mut len),
+                CKR_OK
+            );
+        }
     }
 }
