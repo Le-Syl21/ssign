@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "ssign"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "clap",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "ssign-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "ssign-pkcs11"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "native-pkcs11",
  "native-pkcs11-traits",
