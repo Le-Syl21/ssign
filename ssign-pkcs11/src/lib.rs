@@ -10,11 +10,17 @@
 //! [`ssign_core`]; this crate is the thin PKCS#11 skin over it, built on the
 //! `native-pkcs11` framework (we only supply a [`Backend`]).
 //!
-//! Credentials are read from the environment on first use:
-//!   * `CERTUM_EMAIL` — the account e-mail (required)
-//!   * `CERTUM_OTP`   — the TOTP **seed**; the 6-digit code is derived here, or
-//!   * `CERTUM_TOKEN` — a current 6-digit code (takes precedence over `CERTUM_OTP`
+//! Credentials and optional certificate selection are read from the environment
+//! on first use:
+//!   * `CERTUM_EMAIL`       — the account e-mail (required)
+//!   * `CERTUM_OTP`         — the TOTP **seed**; the 6-digit code is derived here, or
+//!   * `CERTUM_TOKEN`       — a current 6-digit code (takes precedence over `CERTUM_OTP`
 //!     when both are set)
+//!   * `CERTUM_CARD`        — optional cloud card serial (`cardno`) when an account
+//!     holds multiple cards; picks the most recently issued valid code-signing
+//!     certificate on that card
+//!   * `CERTUM_CERT_SERIAL` — optional X.509 certificate serial number (hex); takes
+//!     precedence over `CERTUM_CARD` when both are set
 
 use std::error::Error;
 use std::sync::{Arc, Mutex, Once};
@@ -28,6 +34,7 @@ use native_pkcs11_traits::{
 use pkcs11_sys::{
     CKR_ARGUMENTS_BAD, CKR_BUFFER_TOO_SMALL, CK_BYTE_PTR, CK_SESSION_HANDLE, CK_ULONG_PTR,
 };
+use ssign_core::card::Selector;
 use ssign_core::session::CloudSession;
 
 /// Human-readable label for the token, certificate and key objects.
@@ -75,16 +82,12 @@ impl CertumBackend {
             return Ok(s.clone());
         }
         let email = std::env::var("CERTUM_EMAIL").map_err(|_| boxed("CERTUM_EMAIL is not set"))?;
-        let session = match CloudSession::load_cached(&email) {
-            Some(cached) => cached,
-            None => {
-                let code = otp_code()?;
-                let fresh = CloudSession::open(&email, &code)
-                    .map_err(|e| boxed(format!("Certum cloud login / card fetch failed: {e:#}")))?;
-                fresh.save(&email);
-                fresh
-            }
-        };
+        let selector = Selector::new(
+            std::env::var("CERTUM_CARD").ok(),
+            std::env::var("CERTUM_CERT_SERIAL").ok(),
+        );
+        let (session, _) = CloudSession::load_or_open(&email, &selector, otp_code)
+            .map_err(|e| boxed(format!("Certum cloud login / card fetch failed: {e:#}")))?;
         let session = Arc::new(session);
         *guard = Some(session.clone());
         Ok(session)
