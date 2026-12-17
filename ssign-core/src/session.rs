@@ -36,8 +36,11 @@ const CACHE_TTL_SECS: u64 = 20 * 60;
 pub struct CloudSession {
     http: Client,
     token: Zeroizing<String>,
+    expires_at: u64,
     card: card::Card,
+    selector: card::Selector,
     cert_der: Vec<u8>,
+    cert_serial_bytes: Vec<u8>,
     pubkey_der: Vec<u8>,
     key_id: Vec<u8>,
     /// Memoized last `(digest, signature)`. PKCS#11 clients call `C_Sign` twice
@@ -48,21 +51,151 @@ pub struct CloudSession {
     last: Mutex<Option<([u8; 32], Vec<u8>)>>,
 }
 
+struct CachedRecord {
+    token: Zeroizing<String>,
+    expires_at: u64,
+    card: card::Card,
+    selector: card::Selector,
+}
+
 impl CloudSession {
     /// Log in (email + current 6-digit code) and materialize the card,
     /// certificate and the derived key descriptors.
     pub fn open(email: &str, otp_code: &str) -> Result<Self> {
+        Self::open_with_selector(email, otp_code, &card::Selector::default())
+    }
+
+    /// Log in (email + current 6-digit code) and materialize the card and
+    /// certificate matching `selector`.
+    pub fn open_with_selector(
+        email: &str,
+        otp_code: &str,
+        selector: &card::Selector,
+    ) -> Result<Self> {
+        // Validate selector syntax before spending a single-use OTP on login.
+        selector.parsed_cert_serial()?;
         let token = Zeroizing::new(auth::login(email, otp_code)?.0);
         let http = client::client()?;
-        let card = card::fetch(&http, &token)?;
-        Self::from_parts(http, token, card)
+        let card = card::fetch_selected(&http, &token, selector)?;
+        Self::from_parts(http, token, now() + CACHE_TTL_SECS, card, selector.clone())
+    }
+
+    /// Reuse a valid cached session matching `selector`, switch cards/certs
+    /// using the still-valid cached OAuth token without spending another OTP,
+    /// or log in afresh via `otp_code`.
+    ///
+    /// Returns `(session, reused_cached_token)`.
+    pub fn load_or_open<S, E>(
+        email: &str,
+        selector: &card::Selector,
+        otp_code: impl FnOnce() -> std::result::Result<S, E>,
+    ) -> Result<(Self, bool)>
+    where
+        S: AsRef<str>,
+        E: std::fmt::Display,
+    {
+        selector.parsed_cert_serial()?;
+        if let Some(path) = cache_path() {
+            if let Some(cached) = read_cached_record(&path, email) {
+                let http = client::client()?;
+                if let Ok(session) = Self::from_parts(
+                    http.clone(),
+                    cached.token.clone(),
+                    cached.expires_at,
+                    cached.card,
+                    cached.selector,
+                ) {
+                    if session.matches_selector(selector)? {
+                        return Ok((session, true));
+                    }
+                }
+                // Same account and a fresh token, but a different card/serial
+                // was requested: re-select over the existing bearer token so we
+                // don't burn a second single-use TOTP code within the same window.
+                match card::fetch_selected(&http, &cached.token, selector) {
+                    Ok(selected) => {
+                        let session = Self::from_parts(
+                            http,
+                            cached.token,
+                            cached.expires_at,
+                            selected,
+                            selector.clone(),
+                        )?;
+                        session.save_to(&path, email);
+                        return Ok((session, true));
+                    }
+                    Err(err) if client::is_auth_error(&err) => {
+                        // Cached token was rejected by Certum; fall through to log in again.
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let code = otp_code().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let code = Zeroizing::new(code.as_ref().to_string());
+        let fresh = Self::open_with_selector(email, &code, selector)?;
+        fresh.save(email);
+        Ok((fresh, false))
+    }
+
+    /// List every certificate on the account, reusing a cached OAuth token when
+    /// one is still valid for `email`.
+    pub fn list_certificates<S, E>(
+        email: &str,
+        otp_code: impl FnOnce() -> std::result::Result<S, E>,
+    ) -> Result<Vec<card::CertInfo>>
+    where
+        S: AsRef<str>,
+        E: std::fmt::Display,
+    {
+        let http = client::client()?;
+        let cached_path = cache_path();
+        if let Some(path) = cached_path.as_deref() {
+            if let Some(cached) = read_cached_record(path, email) {
+                match card::list_certificates(&http, &cached.token) {
+                    Ok(certs) => return Ok(certs),
+                    Err(err) if client::is_auth_error(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let code = otp_code().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let code = Zeroizing::new(code.as_ref().to_string());
+        let token = Zeroizing::new(auth::login(email, &code)?.0);
+        let expires_at = now() + CACHE_TTL_SECS;
+        let certs = card::list_certificates(&http, &token)?;
+        // Save the fresh bearer token with the default certificate so an immediate
+        // follow-up `ssign --card ...` or `--cert-serial ...` reuses the login
+        // instead of colliding with Certum's single-use TOTP window.
+        if let (Some(path), Some(default_card)) =
+            (cached_path.as_deref(), card::select_default_card(&certs))
+        {
+            if let Ok(session) = Self::from_parts(
+                http,
+                token,
+                expires_at,
+                default_card,
+                card::Selector::default(),
+            ) {
+                session.save_to(path, email);
+            }
+        }
+        Ok(certs)
     }
 
     /// Build a session from an already-issued token and card (no login).
-    fn from_parts(http: Client, token: Zeroizing<String>, card: card::Card) -> Result<Self> {
+    fn from_parts(
+        http: Client,
+        token: Zeroizing<String>,
+        expires_at: u64,
+        card: card::Card,
+        selector: card::Selector,
+    ) -> Result<Self> {
         let cert_der = crate::authenticode::pem_to_der(&card.certificate_pem)
             .context("decoding the signing certificate")?;
         let cert = Certificate::from_der(&cert_der).context("parsing the signing certificate")?;
+        let cert_serial_bytes =
+            card::canonical_serial_bytes(cert.tbs_certificate().serial_number().as_bytes());
         // The PKCS#1 `RSAPublicKey` (modulus + exponent) — the bare content of
         // the SPKI's BIT STRING, which is the shape PKCS#11 clients expect from
         // a public-key object's CKA_VALUE.
@@ -79,17 +212,43 @@ impl CloudSession {
         Ok(Self {
             http,
             token,
+            expires_at,
             card,
+            selector,
             cert_der,
+            cert_serial_bytes,
             pubkey_der,
             key_id,
             last: Mutex::new(None),
         })
     }
 
+    /// Whether this cached session satisfies `selector` without needing to
+    /// re-query Certum's card/certificate list.
+    pub fn matches_selector(&self, selector: &card::Selector) -> Result<bool> {
+        if let Some(want_serial) = selector.parsed_cert_serial()? {
+            return Ok(self.cert_serial_bytes == want_serial);
+        }
+        // Without an explicit certificate serial, reuse only when the cached
+        // session was chosen by the same card/default policy (not pinned to an
+        // older serial or a different card).
+        if self.selector.cert_serial.is_some() || self.selector.card != selector.card {
+            return Ok(false);
+        }
+        if let Some(want_card) = selector.card.as_deref() {
+            return Ok(self.card.serial == want_card);
+        }
+        Ok(true)
+    }
+
     /// The signing certificate (DER).
     pub fn certificate_der(&self) -> &[u8] {
         &self.cert_der
+    }
+
+    /// The certificate's X.509 serial number in uppercase hexadecimal.
+    pub fn cert_serial_hex(&self) -> String {
+        card::format_serial_hex(&self.cert_serial_bytes)
     }
 
     /// The certificate's public key as a PKCS#1 `RSAPublicKey` DER
@@ -128,41 +287,36 @@ impl CloudSession {
     /// still valid. Best-effort: any problem (missing file, wrong account,
     /// expired token, parse error) yields `None` so the caller logs in afresh.
     pub fn load_cached(email: &str) -> Option<Self> {
-        Self::load_cached_from(&cache_path()?, email)
+        Self::load_cached_with_selector(email, &card::Selector::default())
+    }
+
+    /// Reuse a previously saved session for `email` if it also matches `selector`.
+    pub fn load_cached_with_selector(email: &str, selector: &card::Selector) -> Option<Self> {
+        Self::load_cached_from_with_selector(&cache_path()?, email, selector)
     }
 
     /// [`load_cached`](Self::load_cached) against an explicit path.
+    #[cfg(test)]
     fn load_cached_from(path: &Path, email: &str) -> Option<Self> {
-        // A cache that is not ours, or that others can read, was not written
-        // by write_private: ignore it rather than sign with whatever it holds.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let meta = fs::symlink_metadata(path).ok()?;
-            if !meta.is_file()
-                || meta.uid() != current_uid()
-                || meta.permissions().mode() & 0o077 != 0
-            {
-                return None;
-            }
-        }
-        let raw = Zeroizing::new(fs::read(path).ok()?);
-        let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-        if v.get("email")?.as_str()? != email {
-            return None;
-        }
-        let expires_at = v.get("expires_at")?.as_u64()?;
-        if now() + 120 >= expires_at {
-            return None;
-        }
-        let token = Zeroizing::new(v.get("token")?.as_str()?.to_string());
-        let serial = v.get("serial")?.as_str()?.to_string();
-        let certificate_pem = v.get("cert_pem")?.as_str()?.as_bytes().to_vec();
-        let card = card::Card {
-            serial,
-            certificate_pem,
-        };
-        Self::from_parts(client::client().ok()?, token, card).ok()
+        Self::load_cached_from_with_selector(path, email, &card::Selector::default())
+    }
+
+    /// [`load_cached_with_selector`](Self::load_cached_with_selector) against an explicit path.
+    fn load_cached_from_with_selector(
+        path: &Path,
+        email: &str,
+        selector: &card::Selector,
+    ) -> Option<Self> {
+        let cached = read_cached_record(path, email)?;
+        let session = Self::from_parts(
+            client::client().ok()?,
+            cached.token,
+            cached.expires_at,
+            cached.card,
+            cached.selector,
+        )
+        .ok()?;
+        session.matches_selector(selector).ok()?.then_some(session)
     }
 
     /// Persist this session's token + card so the next process can reuse it
@@ -178,12 +332,57 @@ impl CloudSession {
             "v": 1,
             "email": email,
             "token": self.token.as_str(),
-            "expires_at": now() + CACHE_TTL_SECS,
+            "expires_at": self.expires_at,
             "serial": self.card.serial,
             "cert_pem": String::from_utf8_lossy(&self.card.certificate_pem),
+            "selector_card": self.selector.card,
+            "selector_cert_serial": self.selector.cert_serial,
         });
         let _ = write_private(path, Zeroizing::new(doc.to_string()).as_bytes());
     }
+}
+
+fn read_cached_record(path: &Path, email: &str) -> Option<CachedRecord> {
+    // A cache that is not ours, or that others can read, was not written
+    // by write_private: ignore it rather than sign with whatever it holds.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.uid() != current_uid() || meta.permissions().mode() & 0o077 != 0
+        {
+            return None;
+        }
+    }
+    let raw = Zeroizing::new(fs::read(path).ok()?);
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    if v.get("email")?.as_str()? != email {
+        return None;
+    }
+    let expires_at = v.get("expires_at")?.as_u64()?;
+    if now() + 120 >= expires_at {
+        return None;
+    }
+    let token = Zeroizing::new(v.get("token")?.as_str()?.to_string());
+    let serial = v.get("serial")?.as_str()?.to_string();
+    let certificate_pem = v.get("cert_pem")?.as_str()?.as_bytes().to_vec();
+    let selector = card::Selector::new(
+        v.get("selector_card")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        v.get("selector_cert_serial")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+    );
+    Some(CachedRecord {
+        token,
+        expires_at,
+        card: card::Card {
+            serial,
+            certificate_pem,
+        },
+        selector,
+    })
 }
 
 fn now() -> u64 {
@@ -275,7 +474,7 @@ mod tests {
     use super::*;
 
     /// A session built straight from parts, with no network involved.
-    fn fake_session() -> CloudSession {
+    fn fake_session_with_selector(selector: card::Selector) -> CloudSession {
         use x509_cert::der::pem::LineEnding;
         use x509_cert::der::EncodePem;
         let cert_der = include_bytes!("../tests/fixtures/selftest_cert.der");
@@ -290,9 +489,15 @@ mod tests {
         CloudSession::from_parts(
             client::client().unwrap(),
             Zeroizing::new("token-abc".into()),
+            now() + CACHE_TTL_SECS,
             card,
+            selector,
         )
         .expect("build session from parts")
+    }
+
+    fn fake_session() -> CloudSession {
+        fake_session_with_selector(card::Selector::default())
     }
 
     fn temp_cache(name: &str) -> PathBuf {
@@ -315,6 +520,78 @@ mod tests {
         assert_eq!(loaded.card_serial(), "1234567890");
         assert_eq!(loaded.certificate_der(), fake_session().certificate_der());
         assert_eq!(loaded.key_id(), fake_session().key_id());
+    }
+
+    #[test]
+    fn cache_checks_card_and_cert_serial_selectors() {
+        let path = temp_cache("selector");
+        let card_selector = card::Selector::new(Some("1234567890".into()), None);
+        let session = fake_session_with_selector(card_selector.clone());
+        let serial_hex = session.cert_serial_hex();
+        session.save_to(&path, "user@example.com");
+
+        assert!(CloudSession::load_cached_from_with_selector(
+            &path,
+            "user@example.com",
+            &card_selector
+        )
+        .is_some());
+
+        // Switching from an explicit card back to the default selector must
+        // miss so load_or_open re-selects the default card over the cached token.
+        assert!(CloudSession::load_cached_from_with_selector(
+            &path,
+            "user@example.com",
+            &card::Selector::default()
+        )
+        .is_none());
+
+        let other_card = card::Selector::new(Some("9999999999".into()), None);
+        assert!(CloudSession::load_cached_from_with_selector(
+            &path,
+            "user@example.com",
+            &other_card
+        )
+        .is_none());
+
+        // cert_serial takes precedence over card when both are specified.
+        let serial_wins =
+            card::Selector::new(Some("9999999999".into()), Some(serial_hex.to_lowercase()));
+        assert!(CloudSession::load_cached_from_with_selector(
+            &path,
+            "user@example.com",
+            &serial_wins
+        )
+        .is_some());
+
+        let wrong_serial = card::Selector::new(Some("1234567890".into()), Some("DEAD".into()));
+        assert!(CloudSession::load_cached_from_with_selector(
+            &path,
+            "user@example.com",
+            &wrong_serial
+        )
+        .is_none());
+
+        // A session pinned by cert_serial must not satisfy a card-only selector
+        // (which should pick the latest issued certificate on that card).
+        let pinned_path = temp_cache("selector-pinned");
+        fake_session_with_selector(card::Selector::new(
+            Some("1234567890".into()),
+            Some(serial_hex.clone()),
+        ))
+        .save_to(&pinned_path, "user@example.com");
+        assert!(CloudSession::load_cached_from_with_selector(
+            &pinned_path,
+            "user@example.com",
+            &card_selector
+        )
+        .is_none());
+        assert!(CloudSession::load_cached_from_with_selector(
+            &pinned_path,
+            "user@example.com",
+            &card::Selector::new(None, Some(serial_hex))
+        )
+        .is_some());
     }
 
     #[test]

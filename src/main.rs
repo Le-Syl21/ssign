@@ -8,7 +8,7 @@
 //!
 //! Questions, bugs, beta testing — join the Discord: <https://discord.gg/T37DYHmt2j>
 
-use ssign_core::{authenticode, otp, session::CloudSession, timestamp};
+use ssign_core::{authenticode, card, otp, session::CloudSession, timestamp};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -26,7 +26,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[command(after_help = "Community & support: https://discord.gg/T37DYHmt2j")]
 struct Cli {
     /// PE files to sign (Authenticode: exe/dll/sys). Signed in place unless -o.
-    #[arg(value_name = "FILES", required = true)]
+    #[arg(value_name = "FILES", required_unless_present = "list_certs")]
     files: Vec<PathBuf>,
 
     /// Certum account e-mail.
@@ -60,6 +60,31 @@ struct Cli {
         value_name = "CODE"
     )]
     token: Option<String>,
+
+    /// Cloud card serial (`cardno`) to sign with when an account holds multiple
+    /// cards. If the card has multiple certificates, the most recently issued
+    /// valid code-signing certificate is selected.
+    #[arg(
+        long,
+        env = "CERTUM_CARD",
+        hide_env_values = true,
+        value_name = "CARDNO"
+    )]
+    card: Option<String>,
+
+    /// X.509 certificate serial number (hex) to sign with. Takes precedence over
+    /// `--card` / `CERTUM_CARD` when both are set.
+    #[arg(
+        long,
+        env = "CERTUM_CERT_SERIAL",
+        hide_env_values = true,
+        value_name = "HEX"
+    )]
+    cert_serial: Option<String>,
+
+    /// List the cloud cards and certificates available on the account, then exit.
+    #[arg(long, conflicts_with = "files")]
+    list_certs: bool,
 
     /// Write signed files here instead of overwriting them in place.
     #[arg(short = 'o', long, value_name = "DIR")]
@@ -108,12 +133,24 @@ AUTHENTICATION (exactly one of --otp / --token):
                    manual, local sign when you'd rather not store the seed.
 
 Every flag also reads an environment variable (CERTUM_EMAIL / CERTUM_OTP /
-CERTUM_TOKEN). Prefer the env vars for secrets — a value passed on the command
-line is visible in your shell history and in the process list.
+CERTUM_TOKEN / CERTUM_CARD / CERTUM_CERT_SERIAL). Prefer the env vars for
+secrets — a value passed on the command line is visible in your shell history
+and in the process list.
+
+MULTIPLE CERTIFICATES:
+  --list-certs         list every cloud card and certificate on the account.
+  --card <CARDNO>      pick a cloud card (env: CERTUM_CARD). If it holds
+                       multiple certs, the latest valid code-signing cert wins.
+  --cert-serial <HEX>  pick a cert by X.509 serial in hex
+                       (env: CERTUM_CERT_SERIAL). Overrides --card.
 
 EXAMPLES
   # manual, on your own machine (paste the current code):
   ssign -e you@example.com -T 123456 app.exe
+
+  # inspect available cards and certificates, then sign with a specific card:
+  ssign -e you@example.com -T 123456 --list-certs
+  ssign -e you@example.com -T 123456 --card 1000000000000001 app.exe
 
   # CI / automation (seed once, then unattended):
   export CERTUM_EMAIL=you@example.com CERTUM_OTP=BASE32SEED
@@ -135,7 +172,12 @@ fn main() -> Result<()> {
     cli.otp.zeroize();
     cli.token.zeroize();
 
-    run(&cli, otp).context("signing failed")
+    let context = if cli.list_certs {
+        "listing certificates failed"
+    } else {
+        "signing failed"
+    };
+    run(&cli, otp).context(context)
 }
 
 /// Resolve the current 6-digit code from either the seed or a literal token.
@@ -156,33 +198,68 @@ fn resolve_code(otp: &Otp) -> Result<Zeroizing<String>> {
     }
 }
 
+fn print_certificates(certs: &[card::CertInfo]) {
+    if certs.is_empty() {
+        println!("no certificates found");
+        return;
+    }
+    for (idx, cert) in certs.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        match &cert.card_label {
+            Some(label) => println!("card: {} ({label})", cert.card_serial),
+            None => println!("card: {}", cert.card_serial),
+        }
+        println!("  serial:    {}", cert.cert_serial_hex);
+        println!("  subject:   {}", cert.subject);
+        println!("  issuer:    {}", cert.issuer);
+        println!(
+            "  valid:     {} .. {}",
+            cert.not_before_str, cert.not_after_str
+        );
+        println!(
+            "  code-sign: {}",
+            if cert.is_code_signing { "yes" } else { "no" }
+        );
+    }
+}
+
 fn run(cli: &Cli, otp: Otp) -> Result<()> {
+    if cli.list_certs {
+        let certs = CloudSession::list_certificates(&cli.email, || {
+            if cli.verbose {
+                eprintln!("· logging in as {}…", cli.email);
+            }
+            resolve_code(&otp).map_err(|e| format!("{e:#}"))
+        })
+        .context("listing certificates")?;
+        print_certificates(&certs);
+        return Ok(());
+    }
+
+    let selector = card::Selector::new(cli.card.clone(), cli.cert_serial.clone());
+
     // 1. authenticate (once for the whole batch), through the shared session
     //    cache. Going through `CloudSession` rather than calling `auth::login`
     //    directly is what lets `ssign-pkcs11` pick this token up: a Certum code
     //    is single-use, so a run that signs a PE here and then hands a script to
     //    osslsigncode would otherwise log in twice and replay the same code.
-    let session = match CloudSession::load_cached(&cli.email) {
-        Some(cached) => {
-            if cli.verbose {
-                eprintln!("· reusing the cached session for {}", cli.email);
-            }
-            cached
+    let (session, reused) = CloudSession::load_or_open(&cli.email, &selector, || {
+        if cli.verbose {
+            eprintln!("· logging in as {}…", cli.email);
         }
-        None => {
-            if cli.verbose {
-                eprintln!("· logging in as {}…", cli.email);
-            }
-            let code = resolve_code(&otp)?;
-            let fresh = CloudSession::open(&cli.email, &code).context("login")?;
-            fresh.save(&cli.email);
-            fresh
-        }
-    };
+        resolve_code(&otp).map_err(|e| format!("{e:#}"))
+    })
+    .context("login / certificate selection")?;
     if cli.verbose {
+        if reused {
+            eprintln!("· reusing the cached session for {}", cli.email);
+        }
         eprintln!(
-            "· card {} ready, certificate fetched",
-            session.card_serial()
+            "· card {} ready, certificate {} fetched",
+            session.card_serial(),
+            session.cert_serial_hex()
         );
     }
     let cert_der = session.certificate_der().to_vec();
@@ -447,6 +524,8 @@ mod tests {
             ("CERTUM_EMAIL", "leak-email@example.invalid"),
             ("CERTUM_OTP", "LEAKSEEDJBSWY3DPEHPK3PXP"),
             ("CERTUM_TOKEN", "987654"),
+            ("CERTUM_CARD", "9999888877776666"),
+            ("CERTUM_CERT_SERIAL", "DEADBEEF12345678"),
         ];
         for (name, value) in vars {
             std::env::set_var(name, value);
@@ -476,5 +555,50 @@ mod tests {
         );
         assert!(write_signed_file(&input, &input, b"signed", b"new", true).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn list_certs_does_not_require_files_and_conflicts_with_files() {
+        let parsed = Cli::try_parse_from([
+            "ssign",
+            "-e",
+            "user@example.com",
+            "-T",
+            "123456",
+            "--list-certs",
+        ])
+        .unwrap();
+        assert!(parsed.list_certs);
+        assert!(parsed.files.is_empty());
+
+        assert!(Cli::try_parse_from([
+            "ssign",
+            "-e",
+            "user@example.com",
+            "-T",
+            "123456",
+            "--list-certs",
+            "app.exe",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn empty_card_and_cert_serial_flags_are_treated_as_unset() {
+        let parsed = Cli::try_parse_from([
+            "ssign",
+            "-e",
+            "user@example.com",
+            "-T",
+            "123456",
+            "--card",
+            "",
+            "--cert-serial",
+            "   ",
+            "app.exe",
+        ])
+        .unwrap();
+        let selector = card::Selector::new(parsed.card, parsed.cert_serial);
+        assert_eq!(selector, card::Selector::default());
     }
 }

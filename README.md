@@ -101,6 +101,25 @@ ssign app.exe installer.dll driver.sys
 Files are signed **in place** by default (`--backup` keeps a `.orig`; `-o <DIR>`
 writes elsewhere). See `ssign --help` for every option.
 
+#### Multiple certificates
+
+If your Certum account holds multiple cloud cards or certificates, inspect them
+first and pin the one to use:
+
+```bash
+# List every card (`cardno`) and certificate (`serial`, subject, validity):
+ssign --list-certs
+
+# Select by cloud card serial (picks the latest issued valid code-signing cert on that card):
+ssign --card 1000000000000001 app.exe
+
+# Or pin an exact X.509 certificate serial (hex; takes precedence over --card):
+ssign --cert-serial 0123456789ABCDEF... app.exe
+```
+
+Both flags also read `CERTUM_CARD` and `CERTUM_CERT_SERIAL` (empty values are
+ignored), and the same variables apply to `ssign-pkcs11`.
+
 ### ⚠️ Security: the OTP is a long-lived secret
 
 `-O/--otp` (env `CERTUM_OTP`) is your **TOTP seed** — the base32 secret behind
@@ -198,8 +217,9 @@ osslsigncode sign \
   -in installer.msi -out installer-signed.msi
 ```
 
-It reads the same `CERTUM_EMAIL` / `CERTUM_OTP` (or `CERTUM_TOKEN`) as the CLI
-and **caches the cloud session**, so signing many files in a row needs only one
+It reads the same `CERTUM_EMAIL` / `CERTUM_OTP` (or `CERTUM_TOKEN`), plus the
+optional `CERTUM_CARD` / `CERTUM_CERT_SERIAL` selectors, as the CLI and
+**caches the cloud session**, so signing many files in a row needs only one
 code. `-ac` embeds the Certum "Code Signing 2021 CA" intermediate so the chain
 verifies; for an EV certificate, pass "Extended Validation Code Signing 2021 CA"
 (`ssign-core/src/certs/cevcsca2021.der`) instead, or UAC shows "Unknown publisher". `ssign-pkcs11/tests/sign-all-formats.sh` signs one file of each format
@@ -304,6 +324,25 @@ ssign app.exe installeur.dll pilote.sys
 Les fichiers sont signés **sur place** par défaut (`--backup` garde un `.orig` ;
 `-o <DIR>` écrit ailleurs). Voir `ssign --help` pour toutes les options.
 
+#### Plusieurs certificats
+
+Si votre compte Certum possède plusieurs cartes cloud ou certificats, listez-les
+puis sélectionnez celui à utiliser :
+
+```bash
+# Lister chaque carte (`cardno`) et certificat (`serial`, sujet, validité) :
+ssign --list-certs
+
+# Sélectionner par numéro de carte cloud (choisit le certificat de signature valide émis le plus récemment sur cette carte) :
+ssign --card 1000000000000001 app.exe
+
+# Ou fixer un numéro de série X.509 exact en hexadécimal (prioritaire sur --card) :
+ssign --cert-serial 0123456789ABCDEF... app.exe
+```
+
+Ces options lisent aussi `CERTUM_CARD` et `CERTUM_CERT_SERIAL` (les valeurs vides
+sont ignorées), et les mêmes variables s'appliquent à `ssign-pkcs11`.
+
 ### ⚠️ Sécurité : l'OTP est un secret à longue durée
 
 `-O/--otp` (env `CERTUM_OTP`), c'est votre **seed TOTP** — le secret base32
@@ -404,7 +443,8 @@ osslsigncode sign \
   -in installeur.msi -out installeur-signe.msi
 ```
 
-Il lit les mêmes `CERTUM_EMAIL` / `CERTUM_OTP` (ou `CERTUM_TOKEN`) que la CLI et
+Il lit les mêmes `CERTUM_EMAIL` / `CERTUM_OTP` (ou `CERTUM_TOKEN`), ainsi que
+les sélecteurs optionnels `CERTUM_CARD` / `CERTUM_CERT_SERIAL`, que la CLI et
 **met en cache la session cloud**, donc signer plusieurs fichiers d'affilée ne
 demande qu'un seul code. `-ac` embarque l'intermédiaire Certum « Code Signing
 2021 CA » pour que la chaîne se vérifie ; pour un certificat EV, passez plutôt
