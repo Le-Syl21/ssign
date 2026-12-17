@@ -9,7 +9,7 @@ use der::Decode;
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use std::time::{SystemTime, UNIX_EPOCH};
-use x509_cert::ext::pkix::ExtendedKeyUsage;
+use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage};
 use x509_cert::Certificate;
 
 const OID_CODE_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.3");
@@ -95,6 +95,9 @@ pub struct CertInfo {
     pub not_after_str: String,
     /// Whether the Extended Key Usage extension includes `id-kp-codeSigning`.
     pub is_code_signing: bool,
+    /// Whether Basic Constraints marks this as a CA certificate (an
+    /// intermediate returned alongside the leaf), never a signing candidate.
+    pub is_ca: bool,
     /// Original PEM bytes returned by Certum (sent back verbatim when signing).
     pub certificate_pem: Vec<u8>,
 }
@@ -388,6 +391,12 @@ fn parse_cert_info(card: &CardSummary, certificate_pem: Vec<u8>) -> Result<CertI
                     .is_ok_and(|eku| eku.0.contains(&OID_CODE_SIGNING))
         })
     });
+    let is_ca = tbs.extensions().is_some_and(|exts| {
+        exts.iter().any(|ext| {
+            ext.extn_id == BasicConstraints::OID
+                && BasicConstraints::from_der(ext.extn_value.as_bytes()).is_ok_and(|bc| bc.ca)
+        })
+    });
     Ok(CertInfo {
         card_serial: card.serial.clone(),
         card_label: card.label.clone(),
@@ -400,6 +409,7 @@ fn parse_cert_info(card: &CardSummary, certificate_pem: Vec<u8>) -> Result<CertI
         not_before_str: validity.not_before.to_string(),
         not_after_str: validity.not_after.to_string(),
         is_code_signing,
+        is_ca,
         certificate_pem,
     })
 }
@@ -422,7 +432,8 @@ fn order_cards_with_hint(cards: &[CardSummary], hint: Option<&str>) -> Vec<CardS
     ordered
 }
 
-/// Choose one certificate from a card: prefer currently valid certificates,
+/// Choose one certificate from a card: prefer end-entity certificates over CA
+/// ones (Certum may return the intermediate too), then currently valid ones,
 /// then code-signing EKU, then the latest issuance time (`notBefore`), breaking
 /// ties by later `notAfter`.
 fn select_latest_certificate(mut certs: Vec<CertInfo>, now: u64) -> Result<CertInfo> {
@@ -431,6 +442,7 @@ fn select_latest_certificate(mut certs: Vec<CertInfo>, now: u64) -> Result<CertI
     }
     certs.sort_by(|a, b| {
         (
+            !a.is_ca,
             a.is_valid_at(now),
             a.is_code_signing,
             a.not_before,
@@ -438,6 +450,7 @@ fn select_latest_certificate(mut certs: Vec<CertInfo>, now: u64) -> Result<CertI
             &a.cert_serial_bytes,
         )
             .cmp(&(
+                !b.is_ca,
                 b.is_valid_at(now),
                 b.is_code_signing,
                 b.not_before,
@@ -506,6 +519,7 @@ mod tests {
             not_before_str: format!("{not_before}"),
             not_after_str: format!("{not_after}"),
             is_code_signing,
+            is_ca: false,
             certificate_pem: format!("PEM-{card}-{serial_hex}").into_bytes(),
         }
     }
@@ -622,6 +636,18 @@ mod tests {
     }
 
     #[test]
+    fn card_selection_never_picks_an_intermediate_ca() {
+        let now = 2_000;
+        let cards = vec![card_summary("card-1")];
+        let mut ca = cert_entry("card-1", "CA", 100, 9_000, true);
+        ca.is_ca = true;
+        // The leaf has expired, the intermediate is still valid: keep the leaf.
+        let entries = vec![cert_entry("card-1", "01", 100, 1_500, true), ca];
+        let (chosen, _) = run_select(&cards, &entries, &Selector::default(), now).unwrap();
+        assert_eq!(chosen.certificate_pem, b"PEM-card-1-01");
+    }
+
+    #[test]
     fn unknown_card_or_serial_fails_closed() {
         let cards = vec![card_summary("card-1")];
         let entries = vec![cert_entry("card-1", "11AA", 100, 500, true)];
@@ -658,6 +684,8 @@ mod tests {
             "2A0B797C52F419FF37C56C48E5B001C7FCD602DD"
         );
         assert!(info.subject.contains("ssign selftest"));
+        // The fixture is a self-signed CA (Basic Constraints CA:TRUE).
+        assert!(info.is_ca);
         assert!(info.not_before < info.not_after);
     }
 }
