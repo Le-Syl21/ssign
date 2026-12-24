@@ -6,7 +6,7 @@
 //!
 //! # Community & support
 //!
-//! Questions, bugs, beta testing — join the Discord: <https://discord.gg/T37DYHmt2j>
+//! Questions, bugs, beta testing — join the Discord: <https://discord.gg/ScNZXMDKjf>
 
 use ssign_core::{authenticode, card, otp, session::CloudSession, timestamp};
 
@@ -23,7 +23,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[derive(Parser, Debug)]
 #[command(name = "ssign", version, about, long_about = None)]
 #[command(after_long_help = USAGE_NOTES)]
-#[command(after_help = "Community & support: https://discord.gg/T37DYHmt2j")]
+#[command(after_help = "Community & support: https://discord.gg/ScNZXMDKjf")]
 struct Cli {
     /// PE files to sign (Authenticode: exe/dll/sys). Signed in place unless -o.
     #[arg(value_name = "FILES", required_unless_present = "list_certs")]
@@ -156,7 +156,7 @@ EXAMPLES
   export CERTUM_EMAIL=you@example.com CERTUM_OTP=BASE32SEED
   ssign app.exe helper.dll driver.sys
 
-Community & support: https://discord.gg/T37DYHmt2j
+Community & support: https://discord.gg/ScNZXMDKjf
 ";
 
 fn main() -> Result<()> {
