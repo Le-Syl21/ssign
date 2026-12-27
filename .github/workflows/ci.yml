@@ -21,11 +21,11 @@ jobs:
             lint: true
           - os: ubuntu-24.04
             target: aarch64-unknown-linux-gnu
-            label: linux-aarch64
+            label: linux-arm64
             cross: true
           - os: macos-latest
             target: aarch64-apple-darwin
-            label: macos-aarch64
+            label: macos-arm64
           - os: macos-latest
             target: x86_64-apple-darwin
             label: macos-x86_64
@@ -301,7 +301,7 @@ jobs:
             return 1
           }
 
-          for label in macos-aarch64 macos-x86_64; do
+          for label in macos-arm64 macos-x86_64; do
             echo "::group::$label"
             work="$RUNNER_TEMP/$label"
             mkdir -p "$work"
@@ -325,17 +325,17 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Re-upload the signed macOS aarch64 CLI
+      - name: Re-upload the signed macOS arm64 CLI
         uses: actions/upload-artifact@v7
         with:
-          name: ssign-macos-aarch64
-          path: ssign-macos-aarch64.tar.gz
+          name: ssign-macos-arm64
+          path: ssign-macos-arm64.tar.gz
           overwrite: true
-      - name: Re-upload the signed macOS aarch64 module
+      - name: Re-upload the signed macOS arm64 module
         uses: actions/upload-artifact@v7
         with:
-          name: ssign-pkcs11-macos-aarch64
-          path: ssign-pkcs11-macos-aarch64.tar.gz
+          name: ssign-pkcs11-macos-arm64
+          path: ssign-pkcs11-macos-arm64.tar.gz
           overwrite: true
       - name: Re-upload the signed macOS x86_64 CLI
         uses: actions/upload-artifact@v7
