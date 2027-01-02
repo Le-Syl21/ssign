@@ -68,9 +68,8 @@ impl Totp {
                 .filter(|c| !c.is_whitespace() && *c != '=')
                 .collect(),
         );
-        let secret = base32::decode(base32::Alphabet::Rfc4648 { padding: false }, &cleaned)
-            .map(Zeroizing::new)
-            .ok_or_else(|| anyhow!("secret is not valid base32"))?;
+        let secret =
+            decode_secret(&cleaned).ok_or_else(|| anyhow!("secret is not valid base32"))?;
         if secret.is_empty() {
             bail!("empty TOTP secret");
         }
@@ -134,9 +133,45 @@ fn pct_decode(s: &str) -> Zeroizing<String> {
     Zeroizing::new(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Decode an unpadded RFC 4648 base32 secret as leniently as base32 0.5 did, so a
+/// secret that worked before keeps giving the same key: a last character that
+/// carries no whole byte is dropped, and non-zero trailing bits are ignored.
+fn decode_secret(s: &str) -> Option<Zeroizing<Vec<u8>>> {
+    if !s.is_ascii() {
+        return None;
+    }
+    let s = match s.len() % 8 {
+        1 | 3 | 6 => &s[..s.len() - 1],
+        _ => s,
+    };
+    let enc = base32::RFC4648_NOPAD;
+    let mut buf = Zeroizing::new(vec![0u8; enc.decoded_length(s).ok()?]);
+    match enc.decode_buf(s, &mut buf) {
+        Ok(_) | Err(base32::Error::Noncanonical { .. }) => Some(buf),
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_decoding_stays_lenient() {
+        let d = |s: &str| decode_secret(s).map(|v| v.to_vec());
+        assert_eq!(d("GEZDGNBVGY3TQOJQ"), Some(b"1234567890".to_vec()));
+        assert_eq!(d(""), Some(Vec::new()));
+        // non-zero trailing bits ("GE" is the canonical form)
+        assert_eq!(d("GF"), Some(b"1".to_vec()));
+        // lengths whose last character holds no whole byte
+        assert_eq!(d("GEZDGNBVGY3TQOJQA"), Some(b"1234567890".to_vec()));
+        assert_eq!(d("GEZ"), Some(b"1".to_vec()));
+        assert_eq!(d("GEZDGN"), Some(b"123".to_vec()));
+        // still refused, as before
+        assert_eq!(d("gezdgnbv"), None);
+        assert_eq!(d("GEZD1NBV"), None);
+        assert_eq!(d("GEZDGNB\u{e9}"), None);
+    }
 
     // RFC 6238 test vectors (seed "12345678901234567890" = base32 GEZD...).
     const SEED_SHA1: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
